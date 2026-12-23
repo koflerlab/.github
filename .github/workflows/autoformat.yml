@@ -1,0 +1,115 @@
+# Reusable workflow: formats a PR branch when someone comments /format.
+# Uses the repository's .pre-commit-config.yaml if there is one, otherwise black.
+# Caller template: templates/autoformat.yml
+# Needs the org secrets BOT_CLIENT_ID and BOT_APP_PRIVATE_KEY of the GitHub App "koflerlab-bot"
+# (permissions: Contents read/write, Pull requests read/write; installed on the calling repo).
+on:
+  workflow_call:
+    inputs:
+      black-version:
+        type: string
+        default: "26.10.1"
+    secrets:
+      BOT_CLIENT_ID:
+        required: true
+      BOT_APP_PRIVATE_KEY:
+        required: true
+
+jobs:
+  black-format:
+    # Only on PR comments (not issues) that contain /format, from anybody except bots.
+    if: |
+      github.event.issue.pull_request &&
+      contains(github.event.comment.body, '/format') &&
+      github.event.comment.user.type != 'Bot'
+    name: auto-format
+    runs-on: ubuntu-latest
+    concurrency:
+      group: autoformat-${{ github.event.issue.number }}
+      cancel-in-progress: false
+    steps:
+      - name: Generate token
+        id: generate_token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ secrets.BOT_CLIENT_ID }}
+          private-key: ${{ secrets.BOT_APP_PRIVATE_KEY }}
+
+      - name: Inform user
+        uses: thollander/actions-comment-pull-request@v3
+        with:
+          github-token: ${{ steps.generate_token.outputs.token }}
+          message: |
+            🤖 I will now format your code with black. Check the status [here](https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}).
+
+      - name: Look up PR branch
+        id: pr
+        env:
+          GH_TOKEN: ${{ steps.generate_token.outputs.token }}
+          PR_NUMBER: ${{ github.event.issue.number }}
+        run: |
+          read -r head_repo head_ref base_ref < <(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq '[.head.repo.full_name, .head.ref, .base.ref] | @tsv')
+          echo "head_repo=$head_repo" >> "$GITHUB_OUTPUT"
+          echo "head_ref=$head_ref" >> "$GITHUB_OUTPUT"
+          echo "base_ref=$base_ref" >> "$GITHUB_OUTPUT"
+
+      # The app token only covers this repository, so PRs from forks cannot be pushed to.
+      - name: Stop on fork PRs
+        if: steps.pr.outputs.head_repo != github.repository
+        run: |
+          echo "::error::The PR branch lives in a fork, so the bot cannot push to it. Run 'pre-commit run --all-files' (or black) locally, or rely on pre-commit.ci if it is enabled."
+          exit 1
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.pr.outputs.head_ref }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      # Hooks come from the base branch, so a PR cannot change what the bot executes.
+      - name: Detect formatter
+        id: detect
+        env:
+          BASE_REF: ${{ steps.pr.outputs.base_ref }}
+        run: |
+          if git cat-file -e "origin/${BASE_REF}:.pre-commit-config.yaml" 2>/dev/null; then
+            git show "origin/${BASE_REF}:.pre-commit-config.yaml" > "$RUNNER_TEMP/pre-commit-config.yaml"
+            echo "mode=pre-commit" >> "$GITHUB_OUTPUT"
+          else
+            echo "mode=black" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Format with pre-commit
+        id: precommit
+        if: steps.detect.outputs.mode == 'pre-commit'
+        continue-on-error: true
+        run: |
+          pip install pre-commit
+          pre-commit run --all-files --config "$RUNNER_TEMP/pre-commit-config.yaml"
+
+      - name: Format with black
+        if: steps.detect.outputs.mode == 'black'
+        uses: psf/black@stable
+        with:
+          options: "--verbose"
+          src: "."
+          jupyter: true
+          version: ${{ inputs.black-version }}
+
+      - name: Commit and push
+        env:
+          GH_TOKEN: ${{ steps.generate_token.outputs.token }}
+          HEAD_REF: ${{ steps.pr.outputs.head_ref }}
+        run: |
+          git config user.name "koflerlab-bot[bot]"
+          git config user.email "koflerlab-bot[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "Autoformat" || { echo "No changes to commit"; exit 0; }
+          git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "HEAD:refs/heads/${HEAD_REF}"
+
+      # Some hooks (e.g. ruff lint rules) report problems that they cannot fix by themselves.
+      - name: Report remaining hook failures
+        if: steps.precommit.outcome == 'failure'
+        run: |
+          echo "::warning::Pushed what the hooks could fix automatically. The remaining problems need a manual fix:"
+          pre-commit run --all-files --config "$RUNNER_TEMP/pre-commit-config.yaml" --show-diff-on-failure

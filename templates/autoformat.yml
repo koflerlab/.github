@@ -1,0 +1,11 @@
+# Copy to .github/workflows/autoformat.yml of a repository with Python code.
+name: autoformat
+
+on:
+  issue_comment:
+    types: [created]
+
+jobs:
+  run_autoformat:
+    uses: koflerlab/.github/.github/workflows/autoformat.yml@main
+    secrets: inherit

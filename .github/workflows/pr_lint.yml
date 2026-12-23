@@ -1,0 +1,58 @@
+# Reusable workflow: checks formatting (the repository's pre-commit hooks if configured, otherwise black)
+# and, if it fails, reminds the author of /format.
+# Caller template: templates/pr-lint.yml
+# Needs the org secrets BOT_CLIENT_ID and BOT_APP_PRIVATE_KEY of the GitHub App "koflerlab-bot".
+on:
+  workflow_call:
+    inputs:
+      black-version:
+        type: string
+        default: "26.10.1"
+    secrets:
+      BOT_CLIENT_ID:
+        required: true
+      BOT_APP_PRIVATE_KEY:
+        required: true
+
+jobs:
+  black:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Detect formatter
+        id: detect
+        run: |
+          if [ -f .pre-commit-config.yaml ]; then echo "mode=pre-commit" >> "$GITHUB_OUTPUT"; else echo "mode=black" >> "$GITHUB_OUTPUT"; fi
+      - name: Lint with pre-commit
+        if: steps.detect.outputs.mode == 'pre-commit'
+        run: |
+          pip install pre-commit
+          pre-commit run --all-files --show-diff-on-failure
+      - name: Lint with black
+        if: steps.detect.outputs.mode == 'black'
+        uses: psf/black@stable
+        with:
+          options: "--check --verbose"
+          src: "."
+          jupyter: true
+          version: ${{ inputs.black-version }}
+      - name: Generate token
+        if: failure()
+        id: generate_token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ secrets.BOT_CLIENT_ID }}
+          private-key: ${{ secrets.BOT_APP_PRIVATE_KEY }}
+      - name: Suggest format action on error
+        if: failure()
+        uses: thollander/actions-comment-pull-request@v3
+        with:
+          github-token: ${{ steps.generate_token.outputs.token }}
+          comment-tag: format-reminder
+          message: |
+            🤖 **Code Formatting Reminder**
+
+            The code in this pull request does not pass the formatting checks.
+            Fix it locally or comment `/format` on this PR and the bot will push a formatting commit.
+
+            [![Code style: black](https://img.shields.io/badge/code%20style-black-000000.svg)](https://github.com/psf/black)

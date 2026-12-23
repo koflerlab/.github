@@ -1,0 +1,12 @@
+# Copy to .github/workflows/pr-lint.yml of a repository with Python code.
+name: lint
+
+on:
+  pull_request:
+    branches:
+      - main
+
+jobs:
+  run_lint:
+    uses: koflerlab/.github/.github/workflows/pr_lint.yml@main
+    secrets: inherit
